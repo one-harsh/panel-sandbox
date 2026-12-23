@@ -1,0 +1,106 @@
+# Panel reviews this sandbox's pull requests: a trial of the workflow Panel's
+# own repository will use, with Panel built from its main branch.
+#
+# Nothing from the pull request is ever built, run or tested here. This
+# workflow, its settings and the Panel binary all come from the default branch,
+# with the model's credential in reach; the pull request's commits are fetched
+# only as git objects for Panel to read. That keeps a change from altering its
+# own review, and the credential out of reach of code nobody has reviewed.
+name: panel review
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    name: review
+    # On its own, on every push, for a pull request out of draft by the
+    # repository's owner, a member or a collaborator; otherwise only when one
+    # of them comments /panel alone on the comment's first line, so opening
+    # pull requests never spends the model budget.
+    if: >-
+      (github.event_name == 'pull_request_target'
+        && !github.event.pull_request.draft
+        && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association))
+      || (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+        && (github.event.comment.body == '/panel'
+          || startsWith(github.event.comment.body, format('/panel{0}', fromJSON('"\n"')))
+          || startsWith(github.event.comment.body, format('/panel{0}', fromJSON('"\r\n"')))))
+    # On the job, not the workflow: every comment starts a run, and a run that
+    # joined the group before its condition skipped it would cancel a review.
+    # A push, or asking again, cancels the review it replaces.
+    concurrency:
+      group: panel-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          # The merge base can lie anywhere in the target's history.
+          fetch-depth: 0
+
+      # Detached, so every branch can be fetched under its own name: the
+      # adapter names the change's target, and Panel reads the rules there.
+      - name: Fetch the pull request as objects to read
+        run: |
+          git checkout --quiet --detach
+          git fetch --no-tags origin '+refs/heads/*:refs/heads/*' "+refs/pull/$NUMBER/head:refs/panel/head"
+          # Panel reads the repository without the token that fetched it.
+          git config --local --unset-all http.https://github.com/.extraheader || true
+
+      - uses: actions/checkout@v4
+        with:
+          repository: one-harsh/panel
+          path: .panel-source
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: .panel-source/go.mod
+          cache-dependency-path: .panel-source/**/go.sum
+
+      # Where .github/panel.yaml says the adapter is.
+      - name: Build Panel from its main branch
+        working-directory: .panel-source
+        run: |
+          mkdir -m 700 /home/runner/panel
+          go build -o /home/runner/panel/panel ./cmd/panel
+          go -C adapters/github build -o /home/runner/panel/panel-github ./cmd/panel-github
+
+      # In a step of its own, so the key is never in Panel's environment. The
+      # adapter deletes the file once it has read it.
+      - name: Hand the App's key to the adapter
+        env:
+          PANEL_APP_KEY: ${{ secrets.PANEL_APP_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$PANEL_APP_KEY" > /home/runner/panel/app.pem
+
+      - name: Review
+        env:
+          REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
+        run: |
+          /home/runner/panel/panel review \
+            --surface github --repository "$GITHUB_REPOSITORY" --change "$NUMBER" \
+            --settings .github/panel.yaml \
+            --artifact "$RUNNER_TEMP/review.json"
+
+      # Kept even when publishing failed, so a review that was done is not lost.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: panel-review
+          path: ${{ runner.temp }}/review.json
+          if-no-files-found: ignore

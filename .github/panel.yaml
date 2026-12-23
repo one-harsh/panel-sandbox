@@ -1,0 +1,42 @@
+# The operator's settings for Panel reviewing this sandbox. The
+# workflow reads them from the default branch, so a pull request cannot change
+# the settings it is reviewed under. The credential is read from the variable
+# named by credential_env, which the workflow fills from a repository secret.
+providers:
+  graphn:
+    api: messages
+    base_url: https://model.graphn.ai
+    credential_env: REVIEW_API_KEY
+    # GraphN accepts any output limit without saying what it keeps, so 32,000
+    # holds until a long reply shows its real ceiling.
+    max_output_tokens: 32000
+model:
+  # Chosen on the seeded set over the cheaper deepseek-v4.1-flash, which
+  # finished slower in practice: it wrote more and was refused more.
+  name: glm-5.3
+  provider: graphn
+  # Per million tokens, in USD, from GraphN's pricing. GraphN lists no
+  # separate price for a cache write, so a stored token is priced as fresh.
+  prices: {fresh: 1.40, stored: 1.40, reused: 0.14, output: 4.40}
+  # A model's default reasoning can run long enough to spend a persona's whole
+  # budget; medium leaves room to finish.
+  effort: medium
+surfaces:
+  github:
+    command: [/home/runner/panel/panel-github, --app-id, "6349193", --key-file, /home/runner/panel/app.pem]
+    timeout: 2m
+budget:
+  # GLM reasons at length even at medium effort, and its reasoning is charged
+  # as output: at 400,000 a lens ran out in 3 of its first 11 reviews.
+  token_cap: 800000
+  # The review job stops at 30 minutes; building Panel and posting the review
+  # take about a minute and a half, so a review that runs long ends here
+  # instead, incomplete but published.
+  time_limit: 25m
+trailer: powered by GLM 5.3 on [GraphN](https://graphn.ai)
+rules:
+  # Panel spots a change to this file itself, but not to the workflow that
+  # runs it, which is the operator's too.
+  risk:
+    - paths: [.github/workflows/panel-review.yml]
+      reason: the workflow that runs Panel's reviews of this repository
